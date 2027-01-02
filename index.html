@@ -250,7 +250,7 @@
         <input id="gEm" type="email" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="80" placeholder="例如 name@gmail.com">
       </div>
       <button class="btn hide" id="gBtn" style="font-size:22px;padding:18px">辦理預辦登機 CHECK-IN</button>
-      <div id="qBox" style="margin-top:10px">
+      <div id="qBox" class="hide" style="margin-top:10px">
         <button class="btn" id="qOpen" style="margin:0 0 8px;background:#fffdf6;color:#174a35;border:2px solid #174a35;font-size:min(18px,4.7vw);padding:14px">已預約成功？查詢我的登機證</button>
         <div class="hide" id="qForm" style="text-align:left">
           <div class="fl">預約時填的 Threads 帳號</div>
@@ -425,6 +425,7 @@ const EVENT = {
   "arriveNote": "太平大里立委補選",
   "open": "09:30～11:00",
   "closeAt": "2027-01-02T11:00:00+08:00",
+  "findUntil": "2027-01-02T16:00:00+08:00",
   "place": "大里運動中心",
   "from": "大里運動中心",
   "total": 99,
@@ -674,6 +675,9 @@ if (token) {
   };
   $('logBody').onclick = e => { const b = e.target.closest('.pk'); if (b) { b.disabled = true; b.textContent = '…'; load('mark', Number(b.dataset.n)); } };
   document.addEventListener('visibilitychange', () => { if (!document.hidden && key) load(); });
+  /* 後台名單每 2 秒自動更新（畫面開著、已登入、沒有其他動作進行中才更新） */
+  let busy = false;
+  setInterval(() => { if (key && !document.hidden && !busy && !$('logCard').classList.contains('hide') && !$('aForce').disabled && !document.querySelector('#logBody .pk:disabled')) load(); }, 2000);
   if (key) load(); else show('keyCard', true);
 
 } else {
@@ -703,6 +707,15 @@ if (token) {
   const hms = s => { const hh = Math.floor(s / 3600), mm = Math.floor(s % 3600 / 60), ss = s % 60;
     return (hh ? hh + '<small>小時</small>' : '') + ((hh || mm) ? (hh ? two(mm) : mm) + '<small>分</small>' : '') + ((hh || mm) ? two(ss) : ss) + '<small>秒</small>'; };
   let closeTimer = null;
+  /* 「查詢我的登機證」只在開放預約（09:30）之後、findUntil（16:00）之前出現；額滿或截止後一樣可以查到 16:00 */
+  const FIND_UNTIL = EVENT.findUntil ? Date.parse(EVENT.findUntil) : 0;
+  function syncQ() {
+    const t = Date.now() + offset;
+    const on = openAt > 0 && t >= openAt && (!FIND_UNTIL || t < FIND_UNTIL);
+    show('qBox', on);
+    if (!on) show('qForm', false);
+  }
+  setInterval(syncQ, 3000);
 
   function pass(d, fresh) {
     done = true;
@@ -742,6 +755,7 @@ if (token) {
   function resetBtn() { grabbing = false; $('gBtn').disabled = false; $('gBtn').textContent = '辦理預辦登機 CHECK-IN'; }
   /* 倒數用伺服器時間校正，手機時間不準也沒關係 */
   function tick() {
+    syncQ();
     if (isClosed()) { closed(); return; }
     const left = openAt - (Date.now() + offset);
     if (left > 0) {
@@ -762,33 +776,36 @@ if (token) {
         };
         ct(); closeTimer = setInterval(ct, 500);
       }
-      if (!watching) { watching = true; setTimeout(watch, 4000 + Math.random() * 4000); }
+      if (!watching) { watching = true; setTimeout(watch, 2000); }
     }
   }
-  /* 開放後每 8～12 秒自動更新一次「剩幾個」，額滿會自動變成額滿畫面
-     （刻意不做每 1～3 秒更新：所有人同時一直問，Google 後端會塞住，反而讓大家搶不到） */
   let watching = false, leftN = null;
   function setLeft(n) { leftN = n; $('gLeftN').textContent = n; $('gBookN').textContent = Math.max(0, EVENT.total - n); show('gLeft', true); }   /* 大字顯示剩餘席次 */
   function openTick() { if (!done) $('gMsg').textContent = '開放預約中！' + (EVENT.open.split('～')[1] ? EVENT.open.split('～')[1] + ' 截止倒數' : ''); }   /* 不顯示已開放多久 */
+  /* 平常每 2 秒更新一次；後端回應變慢（超過 2.5 秒）或失敗時，自動退到每 8～12 秒，
+     連續 3 次恢復正常再回到 2 秒 —— 人多時才不會因為大家一直問，反而把預約塞住 */
+  let slow = false, fastHits = 0;
   function watch() {
-    const again = () => setTimeout(watch, 8000 + Math.random() * 4000);
+    const again = () => setTimeout(watch, slow ? 8000 + Math.random() * 4000 : 2000 + Math.random() * 400);
     if (done) return;
     if (!grabbing && isClosed()) { closed(); return; }
     if (grabbing || document.hidden) { again(); return; }
+    const t0 = Date.now();
     api({ action: 'status', dev }).then(d => {
+      if (Date.now() - t0 > 2500) { slow = true; fastHits = 0; } else if (slow && ++fastHits >= 3) { slow = false; fastHits = 0; }
       if (done || grabbing) { if (!done) again(); return; }
       if (d && d.ok && d.mine) { pass(d.mine); return; }
       if (d && d.ok && d.phase === 'after') { closed(!isClosed()); return; }
       if (d && d.ok && d.left <= 0) { full(d); return; }
       if (d && d.ok) setLeft(d.left);
       again();
-    }).catch(again);
+    }).catch(() => { slow = true; fastHits = 0; again(); });
   }
   function load(n) {
     api({ action: 'status', dev }).then(d => {
       if (!d || !d.ok) throw 0;
       if (d.mine) { pass(d.mine); return; }
-      offset = d.now - Date.now(); openAt = d.openAt;
+      offset = d.now - Date.now(); openAt = d.openAt; syncQ();
       setLeft(d.left);
       if (d.phase === 'after') { closed(!isClosed()); return; }
       if (d.phase === 'open' && d.left <= 0) { full(d); return; }
@@ -830,6 +847,7 @@ if (token) {
   };
   $('qTh').oninput = () => { const v = $('qTh').value.replace(/[@＠ 　]/g, ''); if (v !== $('qTh').value) $('qTh').value = v; };
   $('qBtn').onclick = () => {
+    syncQ(); if ($('qBox').classList.contains('hide')) return;
     const th = $('qTh').value.trim().replace(/^@+/, '').toLowerCase(), em = $('qEm').value.trim();
     if (!th || !em) { $('qErr').textContent = '請填預約時的 Threads 帳號和 Email'; return; }
     const back = () => { $('qBtn').disabled = false; $('qBtn').textContent = '查詢登機證'; };
